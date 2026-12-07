@@ -50,22 +50,22 @@ namespace p5rpc.SocialStatTracker
         internal static void LogDebug(string message)
         {
             if (_config.DebugEnabled)
-                _logger.WriteLine($"[Visible Social Stat Points] {message}");
+                _logger.WriteLine($"[Social Stat Tracker] {message}");
         }
 
         internal static void Log(string message)
         {
-            _logger.WriteLine($"[Visible Social Stat Points] {message}");
+            _logger.WriteLine($"[Social Stat Tracker] {message}");
         }
 
         internal static void LogError(string message, Exception e)
         {
-            _logger.WriteLine($"[Visible Social Stat Points] {message}: {e.Message}", System.Drawing.Color.Red);
+            _logger.WriteLine($"[Social Stat Tracker] {message}: {e.Message}", System.Drawing.Color.Red);
         }
 
         internal static void LogError(string message)
         {
-            _logger.WriteLine($"[Visible Social Stat Points] {message}", System.Drawing.Color.Red);
+            _logger.WriteLine($"[Social Stat Tracker] {message}", System.Drawing.Color.Red);
         }
 
         // Pushes the value of an xmm register to the stack, saving it so it can be restored with PopXmm

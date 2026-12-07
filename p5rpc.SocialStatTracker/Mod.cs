@@ -74,6 +74,15 @@ namespace p5rpc.SocialStatTracker
         private bool _sequencerAvailable;
         private EventInfo? _lastEvent;
 
+        // Guards the gain tracking state, which is touched by the watcher thread,
+        // the game's draw thread (through the text hooks) and the sequencer's events
+        private readonly object _gainLock = new();
+
+        // While at the title screen (or in the load that follows it) point changes come from
+        // loading a save, not gains, so tracking just follows the values instead
+        private bool _atTitle;
+        private long _resyncUntil;
+
         // Jumps bigger than this are treated as loading a different save, not a gain
         private const int MaxPlausibleGain = 30;
         // Gains recorded within this window count as one event; a newer gain clears older trackers
@@ -82,6 +91,9 @@ namespace p5rpc.SocialStatTracker
         private const int DrawContinuityMs = 2000;
         // Don't let a return to gameplay clear a gain this recent, its presentation may not have played yet
         private const int SequenceClearGraceMs = 10000;
+        // Keep following the values (instead of tracking gains) this long after each sequence
+        // change while loading, so a save's points landing in memory never read as a gain
+        private const int PostLoadResyncMs = 5000;
 
         // One reusable native buffer per stat for the strings we hand back to the game
         private const int StringBufferSize = 256;
@@ -89,8 +101,6 @@ namespace p5rpc.SocialStatTracker
 
         private int* _currentSocialStat;
         private int* _currentStatLevel;
-
-        private nuint _downwardMoveConst;
 
         public Mod(ModContext context)
         {
@@ -108,10 +118,10 @@ namespace p5rpc.SocialStatTracker
             {
                 p5rLib.Sequencer.SequenceChanged += OnSequenceChanged;
                 _sequencerAvailable = true;
-                Log("Using p5rpc.lib to track game state, gain trackers will clear when returning to gameplay.");
+                LogDebug("Using p5rpc.lib to track game state, gain trackers will clear when returning to gameplay.");
             }
             else
-                Log("Couldn't get p5rpc.lib, gain trackers will only clear based on the configured display time.");
+                LogDebug("Couldn't get p5rpc.lib, gain trackers will only clear based on the configured display time.");
 
             var memory = Memory.Instance;
             _currentSocialStat = (int*)memory.Allocate(4).Address;
@@ -214,11 +224,18 @@ namespace p5rpc.SocialStatTracker
         {
             var watcher = new Thread(() =>
             {
-                while (true)
+                try
                 {
-                    for (int i = 0; i < 5; i++)
-                        UpdateGainTracking(i);
-                    Thread.Sleep(200);
+                    while (true)
+                    {
+                        for (int i = 0; i < 5; i++)
+                            UpdateGainTracking(i);
+                        Thread.Sleep(200);
+                    }
+                }
+                catch (Exception e)
+                {
+                    LogError("The gain watcher died, gains will now only be tracked while stat text is on screen", e);
                 }
             });
             watcher.IsBackground = true;
@@ -227,29 +244,39 @@ namespace p5rpc.SocialStatTracker
 
         private void UpdateGainTracking(int socialStat)
         {
-            short currentPoints = _socialStatPoints[socialStat];
-            short lastSeen = _lastPoints[socialStat];
-            if (currentPoints == lastSeen) return;
-            _lastPoints[socialStat] = currentPoints;
-            if (lastSeen < 0) return; // First time seeing this stat, just take the baseline
-            int gained = currentPoints - lastSeen;
-            if (gained <= 0 || gained > MaxPlausibleGain)
+            lock (_gainLock)
             {
-                _lastGain[socialStat] = 0; // Save loaded rather than points gained, forget the old gain
-                return;
-            }
-            _lastGain[socialStat] = (short)gained;
-            long now = Environment.TickCount64;
-            _lastGainTime[socialStat] = now;
+                short currentPoints = _socialStatPoints[socialStat];
+                if (_atTitle || Environment.TickCount64 < _resyncUntil)
+                {
+                    // A save is being loaded, follow the values so the load doesn't read as a gain
+                    _lastPoints[socialStat] = currentPoints;
+                    _lastGain[socialStat] = 0;
+                    return;
+                }
+                short lastSeen = _lastPoints[socialStat];
+                if (currentPoints == lastSeen) return;
+                _lastPoints[socialStat] = currentPoints;
+                if (lastSeen < 0) return; // First time seeing this stat, just take the baseline
+                int gained = currentPoints - lastSeen;
+                if (gained <= 0 || gained > MaxPlausibleGain)
+                {
+                    _lastGain[socialStat] = 0; // Save loaded rather than points gained, forget the old gain
+                    return;
+                }
+                _lastGain[socialStat] = (short)gained;
+                long now = Environment.TickCount64;
+                _lastGainTime[socialStat] = now;
 
-            // This is a new gain event, trackers from earlier events shouldn't show anymore
-            for (int i = 0; i < 5; i++)
-            {
-                if (i == socialStat || _lastGain[i] == 0) continue;
-                if (now - _lastGainTime[i] > BurstWindowMs)
-                    _lastGain[i] = 0;
+                // This is a new gain event, trackers from earlier events shouldn't show anymore
+                for (int i = 0; i < 5; i++)
+                {
+                    if (i == socialStat || _lastGain[i] == 0) continue;
+                    if (now - _lastGainTime[i] > BurstWindowMs)
+                        _lastGain[i] = 0;
+                }
+                LogDebug($"Stat {socialStat} gained {gained} points ({lastSeen} -> {currentPoints})");
             }
-            LogDebug($"Stat {socialStat} gained {gained} points ({lastSeen} -> {currentPoints})");
         }
 
         // Back in normal gameplay (or the day ended) means any finished gain presentations are over.
@@ -263,20 +290,33 @@ namespace p5rpc.SocialStatTracker
                 or SequenceType.CALENDAR or SequenceType.CALENDAR_RESET;
             LogDebug($"Sequence changed to {sequence.CurrentSequence} (gameplay: {_inGameplay})");
 
-            // A different event starting also means anything an earlier event gave is old news
-            bool newEvent = sequence.EventInfo != null && !sequence.EventInfo.Equals(_lastEvent);
-            if (sequence.EventInfo != null)
-                _lastEvent = sequence.EventInfo;
-
-            if (!_inGameplay && !newEvent)
-                return;
-            string reason = _inGameplay ? "returned to gameplay" : $"event {sequence.EventInfo} started";
-            long now = Environment.TickCount64;
-            for (int i = 0; i < 5; i++)
+            // At the title screen point changes come from loading saves; TITLE through LOAD covers
+            // the shifted values too. The load itself can't be told apart from gameplay (an actual
+            // LOAD reads as FIELD when shifted), so after the title keep resyncing a while past
+            // every sequence change - by the time gains are possible again the window has passed.
+            bool atTitle = sequence.CurrentSequence is SequenceType.TITLE or SequenceType.TITLE_RAPID
+                or SequenceType.LOAD;
+            lock (_gainLock)
             {
-                if (_lastGain[i] == 0 || now - _lastGainTime[i] < SequenceClearGraceMs) continue;
-                _lastGain[i] = 0;
-                LogDebug($"Cleared gain tracker for stat {i} ({reason})");
+                long now = Environment.TickCount64;
+                if (!atTitle && (_atTitle || now < _resyncUntil))
+                    _resyncUntil = now + PostLoadResyncMs;
+                _atTitle = atTitle;
+
+                // A different event starting also means anything an earlier event gave is old news
+                bool newEvent = sequence.EventInfo != null && !sequence.EventInfo.Equals(_lastEvent);
+                if (sequence.EventInfo != null)
+                    _lastEvent = sequence.EventInfo;
+
+                if (!_inGameplay && !newEvent)
+                    return;
+                string reason = _inGameplay ? "returned to gameplay" : $"event {sequence.EventInfo} started";
+                for (int i = 0; i < 5; i++)
+                {
+                    if (_lastGain[i] == 0 || now - _lastGainTime[i] < SequenceClearGraceMs) continue;
+                    _lastGain[i] = 0;
+                    LogDebug($"Cleared gain tracker for stat {i} ({reason})");
+                }
             }
         }
 
@@ -284,23 +324,26 @@ namespace p5rpc.SocialStatTracker
         // on screen it stays until the text stops being drawn so it can't vanish mid-display
         private short GetDisplayedGain(int socialStat)
         {
-            short gain = _lastGain[socialStat];
-            long now = Environment.TickCount64;
-            bool show = gain > 0;
-            if (show && !(_trackerShowing[socialStat] && now - _lastDrawTime[socialStat] < DrawContinuityMs))
+            lock (_gainLock)
             {
-                int displaySeconds = _configuration.GainDisplaySeconds;
-                show = displaySeconds <= 0 || now - _lastGainTime[socialStat] < displaySeconds * 1000L;
+                short gain = _lastGain[socialStat];
+                long now = Environment.TickCount64;
+                bool show = gain > 0;
+                if (show && !(_trackerShowing[socialStat] && now - _lastDrawTime[socialStat] < DrawContinuityMs))
+                {
+                    int displaySeconds = _configuration.GainDisplaySeconds;
+                    show = displaySeconds <= 0 || now - _lastGainTime[socialStat] < displaySeconds * 1000L;
 
-                // Outside of events (i.e. checking your stats in the menu) trackers only
-                // show if the user wants them there or the gain literally just happened
-                if (show && _inGameplay && _sequencerAvailable && !_configuration.ShowInMenu
-                    && now - _lastGainTime[socialStat] >= SequenceClearGraceMs)
-                    show = false;
+                    // Outside of events (i.e. checking your stats in the menu) trackers only
+                    // show if the user wants them there or the gain literally just happened
+                    if (show && _inGameplay && _sequencerAvailable && !_configuration.ShowInMenu
+                        && now - _lastGainTime[socialStat] >= SequenceClearGraceMs)
+                        show = false;
+                }
+                _trackerShowing[socialStat] = show;
+                _lastDrawTime[socialStat] = now;
+                return show ? gain : (short)0;
             }
-            _trackerShowing[socialStat] = show;
-            _lastDrawTime[socialStat] = now;
-            return show ? gain : (short)0;
         }
 
         private const char Arrow = '→';
@@ -400,7 +443,7 @@ namespace p5rpc.SocialStatTracker
             // Apply settings from configuration.
             // ... your code here.
             _configuration = configuration;
-            _logger.WriteLine($"[{_modConfig.ModId}] Config Updated: Applying");
+            LogDebug("Config Updated: Applying");
         }
         #endregion
 
